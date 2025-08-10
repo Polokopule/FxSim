@@ -1,0 +1,662 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Forex Simulator with Candles, SL/TP & News</title>
+  <!-- Firebase SDK -->
+  <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-auth.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
+
+  <!-- Lightweight Charts -->
+  <script src="https://unpkg.com/lightweight-charts@3.8.0/dist/lightweight-charts.standalone.production.js"></script>
+
+  <style>
+    body { font-family: system-ui; padding: 20px; }
+    #chart { border: 1px solid #ddd; margin: 10px 0; background: #fafafa; height: 300px; width: 800px; }
+    .trade-panel { margin: 10px 0; }
+    #openTrades { max-height: 150px; overflow-y: auto; border: 1px solid #ccc; padding: 5px; }
+    .trade-item { padding: 5px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }
+    .trade-item:last-child { border-bottom: none; }
+    button.close-btn { margin-left: 10px; }
+    #newsList div { margin-bottom: 5px; }
+  </style>
+</head>
+<body>
+
+  <h1>Forex Simulator (Candlestick + SL/TP + News)</h1>
+
+  <div id="auth">
+    <button id="btnDemo">Sign in as Demo User</button>
+  </div>
+
+  <div id="app" style="display:none">
+    <div>Balance: <span id="balance"></span></div>
+    <div id="chart"></div>
+
+    <div class="trade-panel">
+      <select id="pair"><option>EURUSD</option><option>GBPUSD</option></select>
+      <input id="lotSize" type="number" value="0.1" step="0.01" placeholder="Lot Size" />
+      <input id="orderSL" placeholder="Stop Loss (optional)" />
+      <input id="orderTP" placeholder="Take Profit (optional)" />
+      <button id="btnBuy">Buy</button>
+      <button id="btnSell">Sell</button>
+    </div>
+
+    <h3>Open Trades <small>(Click close to close trade)</small></h3>
+    <div id="openTrades"></div>
+    <button id="closeProfitable">Close All Profitable Trades</button>
+    <button id="closeLossTrades">Close All Losing Trades</button>
+
+    <h3>Create Signal</h3>
+    <input id="sigPair" value="EURUSD" />
+    <select id="sigDir"><option>buy</option><option>sell</option></select>
+    <input id="sigEntry" placeholder="entry price" />
+    <input id="sigSL" placeholder="stop loss" />
+    <input id="sigTP" placeholder="take profit" />
+    <button id="publishSignal">Publish Signal</button>
+
+    <h3>Create News Event</h3>
+    <input id="newsTitle" placeholder="News Title" />
+    <select id="newsImpact">
+      <option value="low">Low</option>
+      <option value="medium">Medium</option>
+      <option value="high">High</option>
+    </select>
+    <input type="datetime-local" id="newsStartTime" />
+    <input type="number" id="newsDuration" placeholder="Duration (minutes)" value="10" />
+    <button id="publishNews">Publish News</button>
+    <div id="newsList"></div>
+
+    <h3>Export</h3>
+    <button id="exportCsv">Export Trades CSV (IRS)</button>
+  </div>
+
+<script>
+  // Firebase config & init
+  const firebaseConfig = {
+    apiKey: "AIzaSyDB_vVn7InTL3i4X3v9L28oyO6235mD7Po",
+    authDomain: "kazi-dc0fd.firebaseapp.com",
+    databaseURL: "https://kazi-dc0fd-default-rtdb.firebaseio.com",
+    projectId: "kazi-dc0fd",
+    storageBucket: "kazi-dc0fd.appspot.com",
+    messagingSenderId: "139734513340",
+    appId: "1:139734513340:web:069fbb3fd9133c687582b9"
+  };
+  firebase.initializeApp(firebaseConfig);
+  const auth = firebase.auth();
+  const db = firebase.database();
+
+  // price line maps
+  const slPriceLines = new Map();
+  const tpPriceLines = new Map();
+  const entryPriceLines = new Map();
+
+  // chart variables (created after DOM ready)
+  let chart = null;
+  let candleSeries = null;
+
+  // Market simulator with news impact
+  function MarketSim(seed, startPrice) {
+    this.seed = seed;
+    this.price = startPrice;
+    this.random = function() {
+      this.seed = (this.seed * 16807) % 2147483647;
+      return (this.seed - 1) / 2147483646;
+    };
+    this.nextPrice = function() {
+      const now = Date.now();
+      const activeNews = getActiveNews(now);
+
+      let volatility = 0.0015;
+      if (activeNews) {
+        switch ((activeNews.impact || 'low').toLowerCase()) {
+          case 'high': volatility = 0.007; break;
+          case 'medium': volatility = 0.004; break;
+          case 'low': default: volatility = 0.0025; break;
+        }
+      }
+      const change = (this.random() - 0.5) * volatility;
+      this.price = +(this.price + change).toFixed(5);
+      return this.price;
+    };
+  }
+
+  // Candle manager with persistent store
+  function CandleManager(periodSeconds) {
+    this.period = periodSeconds * 1000;
+    this.candles = [];
+    this.current = null;
+    this.loadingComplete = false;
+
+    this.addTick = function(price) {
+      const now = Date.now();
+      if (!this.current) {
+        this.current = { open: price, high: price, low: price, close: price, start: now };
+      }
+      this.current.high = Math.max(this.current.high, price);
+      this.current.low = Math.min(this.current.low, price);
+      this.current.close = price;
+
+      if (now - this.current.start >= this.period) {
+        this.candles.push(this.current);
+        saveCandleToDB(this.current);
+        if (this.candles.length > 100) this.candles.shift();
+        this.current = null;
+      }
+    };
+
+    this.loadFromDB = async function() {
+      const snap = await db.ref('candles').orderByChild('start').limitToLast(100).once('value');
+      this.candles = [];
+      snap.forEach(childSnap => {
+        const v = childSnap.val();
+        if (v && typeof v.start === 'number') this.candles.push(v);
+      });
+      this.candles.sort((a,b) => a.start - b.start);
+      this.loadingComplete = true;
+    };
+  }
+
+  // Save candle to Firebase
+  async function saveCandleToDB(candle) {
+    try {
+      const ref = db.ref('candles').orderByChild('start').equalTo(candle.start);
+      const snap = await ref.once('value');
+      if (snap.exists()) return;
+      await db.ref('candles').push(candle);
+    } catch(e) {
+      console.warn('Failed to save candle:', e);
+    }
+  }
+
+  // Convert candles to Lightweight Chart format safely
+  function convertCandlesToLWC(candleArray) {
+    if (!Array.isArray(candleArray)) return [];
+    return candleArray
+      .filter(c => c && typeof c.start === 'number' && c.open != null && c.high != null && c.low != null && c.close != null)
+      .map(c => ({
+        time: Math.floor(c.start / 1000),
+        open: c.open || 0,
+        high: c.high || 0,
+        low: c.low || 0,
+        close: c.close || 0,
+      }));
+  }
+
+  // News system
+  let newsList = [];
+  async function loadNews() {
+    const snap = await db.ref('news').orderByChild('startTime').once('value');
+    newsList = [];
+    snap.forEach(childSnap => {
+      const newsItem = { id: childSnap.key, ...childSnap.val() };
+      newsList.push(newsItem);
+    });
+    console.log('Loaded news:', newsList);
+    renderNewsList();
+  }
+  function getActiveNews(now) {
+    return newsList.find(n => {
+      const start = n?.startTime || 0;
+      const end = start + (n?.duration || 10) * 60 * 1000;
+      return now >= start && now <= end;
+    });
+  }
+  function renderNewsList() {
+    const container = document.getElementById('newsList');
+    if (!container) return;
+    container.innerHTML = '<h4>Upcoming News Events:</h4>';
+    const now = Date.now();
+
+    newsList.forEach(n => {
+      const startTime = n.startTime || 0;
+      const duration = n.duration || 0;
+      const impact = n.impact || "low";
+      const title = n.title || "Untitled News";
+      const startDate = startTime ? new Date(startTime) : new Date();
+
+      const status = (now >= startTime && now <= startTime + duration * 60000) ? ' (ACTIVE)' : '';
+      container.innerHTML += `<div><b>${title}</b> | Impact: ${impact} | Starts: ${startDate.toLocaleString()} | Duration: ${duration} min${status}</div>`;
+    });
+  }
+
+  // Initialize market and candles
+  const market = new MarketSim(42, 1.10000);
+  const candles = new CandleManager(5);
+
+  // chart creation moved to DOMContentLoaded below (to avoid 'Value is null')
+
+  let lastCandleTime = 0;
+
+  // Open trades cache
+  let openTrades = [];
+
+  // Load open trades from DB
+  async function loadOpenTrades(uid) {
+    const snap = await db.ref('positions').orderByChild('userId').equalTo(uid).once('value');
+    openTrades = [];
+    snap.forEach(childSnap => {
+      const d = childSnap.val();
+      if (d && d.status === 'open') openTrades.push({ id: childSnap.key, ...d });
+    });
+    renderOpenTrades();
+    updateTradeMarkers();
+  }
+
+  // Render trades list UI with safe access
+  function renderOpenTrades() {
+    const container = document.getElementById('openTrades');
+    if (!container) return;
+    container.innerHTML = '';
+
+    openTrades.forEach(trade => {
+      if (!trade || trade.entryPrice == null || trade.lot == null || trade.type == null) return;
+      const pnl = calculatePnL(trade, market.price);
+      const pnlColor = pnl >= 0 ? 'green' : 'red';
+
+      const el = document.createElement('div');
+      el.className = 'trade-item';
+      el.innerHTML = `
+        <div>
+          ${trade.type.toUpperCase()} ${trade.lot} lots @ ${trade.entryPrice.toFixed(5)} (P/L: <span style="color:${pnlColor}">${pnl.toFixed(2)}</span>)
+        </div>
+        <button class="close-btn" data-id="${trade.id}">Close</button>
+      `;
+      container.appendChild(el);
+    });
+
+    container.querySelectorAll('.close-btn').forEach(btn => {
+      btn.onclick = () => {
+        const id = btn.getAttribute('data-id');
+        const trade = openTrades.find(t => t.id === id);
+        if (trade) closeTrade(trade, market.price);
+      };
+    });
+  }
+
+  // Calculate current PnL of a trade given price
+  function calculatePnL(trade, currentPrice) {
+    const pnlPerLot = (trade.type === 'buy' ? currentPrice - trade.entryPrice : trade.entryPrice - currentPrice) * 100000;
+    return pnlPerLot * trade.lot;
+  }
+
+  // Close a single trade manually
+  async function closeTrade(trade, closePrice) {
+    const pnl = calculatePnL(trade, closePrice);
+    await db.ref('positions/' + trade.id).update({
+      status: 'closed',
+      closePrice,
+      closeAt: Date.now(),
+      pnl
+    });
+    openTrades = openTrades.filter(t => t.id !== trade.id);
+
+    const balRef = db.ref('demoAccounts/' + auth.currentUser.uid);
+    const snap = await balRef.once('value');
+    const currentBalance = (snap.val() && snap.val().balance) ? snap.val().balance : 0;
+    const newBal = currentBalance + pnl;
+    await balRef.update({ balance: newBal });
+    const balEl = document.getElementById('balance');
+    if (balEl) balEl.innerText = newBal.toFixed(2);
+
+    renderOpenTrades();
+    updateTradeMarkers();
+  }
+
+  // Close all profitable trades
+  document.getElementById('closeProfitable').onclick = () => {
+    openTrades.filter(t => calculatePnL(t, market.price) > 0)
+      .forEach(t => closeTrade(t, market.price));
+  };
+  // Close all losing trades
+  document.getElementById('closeLossTrades').onclick = () => {
+    openTrades.filter(t => calculatePnL(t, market.price) < 0)
+      .forEach(t => closeTrade(t, market.price));
+  };
+
+  // Place order (buy or sell)
+  document.getElementById('btnBuy').onclick = () => placeOrder('buy');
+  document.getElementById('btnSell').onclick = () => placeOrder('sell');
+
+  async function placeOrder(type) {
+    const user = auth.currentUser;
+    if (!user) {
+      alert("You must be signed in!");
+      return;
+    }
+    const lot = parseFloat(document.getElementById('lotSize')?.value || "0.1") || 0.1;
+    const slRaw = (document.getElementById('orderSL')?.value || "").trim();
+    const tpRaw = (document.getElementById('orderTP')?.value || "").trim();
+    const sl = slRaw === '' ? null : parseFloat(slRaw);
+    const tp = tpRaw === '' ? null : parseFloat(tpRaw);
+
+    const newTradeRef = db.ref('positions').push();
+    await newTradeRef.set({
+      userId: user.uid,
+      pair: document.getElementById('pair').value,
+      type,
+      lot,
+      entryPrice: market.price,
+      sl,
+      tp,
+      createdAt: Date.now(),
+      status: 'open',
+    });
+    openTrades.push({ id: newTradeRef.key, pair: document.getElementById('pair').value, type, lot, entryPrice: market.price, sl, tp, createdAt: Date.now() });
+    renderOpenTrades();
+    updateTradeMarkers();
+    alert(`${type.toUpperCase()} order placed at ${market.price} (SL=${sl ?? 'none'}, TP=${tp ?? 'none'})`);
+  }
+
+  // Auto-close trades only if SL or TP is set and price hit those levels
+  async function checkTrades(price) {
+    for (let trade of [...openTrades]) {
+      if (trade.sl == null && trade.tp == null) continue;
+
+      if (trade.type === 'buy') {
+        if ((trade.sl != null && price <= trade.sl) || (trade.tp != null && price >= trade.tp)) {
+          await closeTrade(trade, price);
+        }
+      } else {
+        if ((trade.sl != null && price >= trade.sl) || (trade.tp != null && price <= trade.tp)) {
+          await closeTrade(trade, price);
+        }
+      }
+    }
+  }
+
+  // Markers and price lines update
+  function updateTradeMarkers() {
+    if (!candleSeries) return;
+
+    try {
+      candleSeries.setMarkers([]);
+    } catch(e) { /* ignore if series not ready */ }
+
+    // Remove and clear SL lines
+    slPriceLines.forEach(line => {
+      try { candleSeries.removePriceLine(line); } catch(e){}
+    });
+    slPriceLines.clear();
+
+    // Remove and clear TP lines
+    tpPriceLines.forEach(line => {
+      try { candleSeries.removePriceLine(line); } catch(e){}
+    });
+    tpPriceLines.clear();
+
+    // Remove and clear Entry lines
+    entryPriceLines.forEach(line => {
+      try { candleSeries.removePriceLine(line); } catch(e){}
+    });
+    entryPriceLines.clear();
+
+    let markers = [];
+
+    openTrades.forEach(trade => {
+      if (!trade || !trade.createdAt || trade.entryPrice == null) return;
+      const time = Math.floor(trade.createdAt / 1000);
+      const color = trade.type === 'buy' ? 'green' : 'red';
+      const shape = trade.type === 'buy' ? 'arrowUp' : 'arrowDown';
+      const text = `${trade.type.toUpperCase()} ${trade.lot} lots`;
+
+      markers.push({
+        time,
+        position: 'aboveBar',
+        color,
+        shape,
+        text,
+        textColor: color,
+        size: 3,
+      });
+
+      if (trade.sl != null) {
+        try {
+          const slLine = candleSeries.createPriceLine({
+            price: trade.sl,
+            color: 'orange',
+            lineWidth: 1,
+            lineStyle: LightweightCharts.LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: 'SL',
+            axisLabelPosition: 'left',
+          });
+          slPriceLines.set(trade.id, slLine);
+        } catch(e) {}
+      }
+
+      if (trade.tp != null) {
+        try {
+          const tpLine = candleSeries.createPriceLine({
+            price: trade.tp,
+            color: 'lime',
+            lineWidth: 1,
+            lineStyle: LightweightCharts.LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: 'TP',
+            axisLabelPosition: 'left',
+          });
+          tpPriceLines.set(trade.id, tpLine);
+        } catch(e) {}
+      }
+
+      if (trade.entryPrice != null) {
+        try {
+          const entryLine = candleSeries.createPriceLine({
+            price: trade.entryPrice,
+            color: color,
+            lineWidth: 2,
+            lineStyle: LightweightCharts.LineStyle.Solid,
+            axisLabelVisible: true,
+            title: 'Entry',
+            axisLabelPosition: 'left',
+          });
+          entryPriceLines.set(trade.id, entryLine);
+        } catch(e) {}
+      }
+    });
+
+    try { candleSeries.setMarkers(markers); } catch(e) {}
+  }
+
+  function convertSingleCandleToLWC(candle) {
+    if (!candle) return null;
+    const requiredFields = ['open', 'high', 'low', 'close', 'start'];
+    for (const f of requiredFields) {
+      if (candle[f] == null) return null;
+    }
+    return {
+      time: Math.floor(candle.start / 1000),
+      open: candle.open,
+      high: candle.high,
+      low: candle.low,
+      close: candle.close,
+    };
+  }
+
+  async function startMarketSim() {
+    // ensure series exists
+    if (!candleSeries) {
+      console.warn('Candle series not ready yet. Delaying market sim start.');
+      // wait until candleSeries exists
+      await new Promise(resolve => {
+        const check = setInterval(() => {
+          if (candleSeries) { clearInterval(check); resolve(); }
+        }, 50);
+      });
+    }
+
+    if (!candles.loadingComplete) {
+      await candles.loadFromDB();
+      if (candles.candles.length) {
+        market.price = candles.candles[candles.candles.length - 1].close;
+        const initialData = convertCandlesToLWC(candles.candles);
+        if (initialData.length > 0 && candleSeries) {
+          candleSeries.setData(initialData);
+        } else {
+          console.warn('No valid candle data to set');
+        }
+        lastCandleTime = initialData.length > 0 ? initialData[initialData.length -1].time : 0;
+      }
+    }
+
+    setInterval(async () => {
+      const price = market.nextPrice();
+      candles.addTick(price);
+
+      const completedCandles = convertCandlesToLWC(candles.candles);
+      if (!completedCandles || completedCandles.length === 0) {
+        console.warn('No candle data available, skipping chart update');
+        return;
+      }
+
+      const lastCompleted = completedCandles[completedCandles.length - 1];
+
+      if (lastCompleted.time !== lastCandleTime) {
+        try { candleSeries.update(lastCompleted); } catch(e) {}
+        lastCandleTime = lastCompleted.time;
+      }
+
+      const currentLWC = convertSingleCandleToLWC(candles.current);
+      if (currentLWC && currentLWC.time >= lastCandleTime) {
+        try { candleSeries.update(currentLWC); } catch(e) {}
+      }
+
+      await checkTrades(price);
+      renderOpenTrades();
+      updateTradeMarkers();
+    }, 500);
+  }
+
+  // Signals functionality (unchanged)
+  document.getElementById('publishSignal').onclick = async () => {
+    const user = auth.currentUser;
+    if (!user) { alert('Sign in first'); return; }
+    const pair = document.getElementById('sigPair').value;
+    const direction = document.getElementById('sigDir').value;
+    const entry = parseFloat(document.getElementById('sigEntry').value) || market.price;
+    const sl = parseFloat(document.getElementById('sigSL').value) || null;
+    const tp = parseFloat(document.getElementById('sigTP').value) || null;
+
+    const signalsRef = db.ref('signals').push();
+    await signalsRef.set({
+      userId: user.uid,
+      pair,
+      direction,
+      entry,
+      sl,
+      tp,
+      createdAt: Date.now(),
+      published: true,
+    });
+    alert('Signal published!');
+  };
+
+  // Publish news event
+  document.getElementById('publishNews').onclick = async () => {
+    const user = auth.currentUser;
+    if (!user) { alert('Sign in first'); return; }
+    const title = (document.getElementById('newsTitle').value || '').trim();
+    const impact = document.getElementById('newsImpact').value;
+    const startTimeStr = document.getElementById('newsStartTime').value;
+    const duration = parseInt(document.getElementById('newsDuration').value, 10) || 10;
+
+    if (!title || !startTimeStr) {
+      alert('Please enter valid news title and start time');
+      return;
+    }
+
+    const startTime = new Date(startTimeStr).getTime();
+    if (isNaN(startTime)) {
+      alert('Invalid start time');
+      return;
+    }
+
+    const newsRef = db.ref('news').push();
+    await newsRef.set({
+      userId: user.uid,
+      title,
+      impact,
+      startTime,
+      duration,
+      createdAt: Date.now(),
+    });
+
+    await loadNews();
+    alert('News event published!');
+  };
+
+  // Auth & UI setup
+  document.getElementById('btnDemo').onclick = () => auth.signInAnonymously();
+
+  // CREATE CHART AFTER DOM LOADED
+  window.addEventListener('DOMContentLoaded', () => {
+    const chartContainer = document.getElementById('chart');
+    if (!chartContainer) {
+      console.error("Chart container not found!");
+      return;
+    }
+
+    // create chart safely
+    try {
+      chart = LightweightCharts.createChart(chartContainer, {
+        width: 800, height: 300,
+        layout: { backgroundColor: '#fafafa', textColor: '#333' },
+        grid: { vertLines: { color: '#eee' }, horzLines: { color: '#eee' } },
+        crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: '#ccc' },
+        timeScale: { borderColor: '#ccc', timeVisible: true, secondsVisible: false }
+      });
+
+      candleSeries = chart.addCandlestickSeries({
+        upColor: '#26a69a',
+        downColor: '#ef5350',
+        borderVisible: true,
+        wickVisible: true,
+        borderColor: '#000',
+        wickColor: '#000',
+      });
+    } catch (e) {
+      console.error('Failed to create chart:', e);
+    }
+
+    // handle resize safely
+    window.addEventListener('resize', () => {
+      if (!chart) return;
+      try {
+        chart.applyOptions({ width: chartContainer.clientWidth });
+      } catch (e) {}
+    });
+  });
+
+  auth.onAuthStateChanged(async (user) => {
+    if (user) {
+      document.getElementById('auth').style.display = 'none';
+      document.getElementById('app').style.display = '';
+
+      // Ensure demo account exists
+      const demoRef = db.ref('demoAccounts/' + user.uid);
+      const snap = await demoRef.once('value');
+      if (!snap.exists()) {
+        await demoRef.set({ balance: 10000.0, createdAt: Date.now() });
+      }
+      const balSnap = await demoRef.once('value');
+      const data = balSnap.val() || {};
+      const balance = typeof data.balance === 'number' ? data.balance : 0;
+      const balEl = document.getElementById('balance');
+      if (balEl) balEl.innerText = parseFloat(balance).toFixed(2);
+
+      await loadOpenTrades(user.uid);
+      await loadNews();
+
+      // start market sim (will wait for candleSeries if not yet ready)
+      startMarketSim();
+    } else {
+      document.getElementById('auth').style.display = '';
+      document.getElementById('app').style.display = 'none';
+    }
+  });
+</script>
+</body>
+</html>
